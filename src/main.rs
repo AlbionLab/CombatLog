@@ -1,5 +1,5 @@
 mod decode;
-mod log;
+mod params;
 mod tracker;
 
 use std::path::PathBuf;
@@ -8,15 +8,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use combatlog::record::{EXTENSION, Record, Writer};
+use combatlog::text::{clock, short, stamp};
 use meter_core::CaptureFrame;
 use meter_core::capture::pcap::PcapFile;
-use serde_json::json;
 
 use decode::Decoder;
-use log::Log;
 use tracker::Tracker;
 
-const HELP: &str = "combatlog - records Albion Online combat and party traffic to JSON Lines
+const HELP: &str = "combatlog - records Albion Online combat and party traffic for analysis
 
 usage:
   combatlog [options]           capture live until Ctrl+C
@@ -26,7 +26,7 @@ usage:
 options:
   --device NAME    capture device (default: every interface)
   --out DIR        where logs go (default: ./logs)
-  --all            log every decoded message, not only combat and party ones
+  --all            log every decoded message, not only the ones Albion Meter reads
   --quiet          no periodic summary
 ";
 
@@ -73,59 +73,47 @@ fn now_us() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64)
 }
 
-fn stamp(micros: i64) -> String {
-    let secs = micros.div_euclid(1_000_000);
-    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let (h, m, s) = (rest / 3600, rest / 60 % 60, rest % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}{month:02}{day:02}-{h:02}{m:02}{s:02}")
-}
-
-fn clock(micros: i64) -> String {
-    let stamp = stamp(micros);
-    format!("{}:{}:{}", &stamp[9..11], &stamp[11..13], &stamp[13..15])
-}
-
-fn short(value: f64) -> String {
-    match value {
-        v if v >= 1e6 => format!("{:.2}M", v / 1e6),
-        v if v >= 1e3 => format!("{:.1}k", v / 1e3),
-        v => format!("{v:.0}"),
-    }
-}
-
 struct Session {
     decoder: Decoder,
     tracker: Tracker,
-    log: Log,
+    log: Writer,
+    path: PathBuf,
     all: bool,
-    records: Vec<serde_json::Value>,
+    records: Vec<Record>,
 }
 
 impl Session {
     fn feed(&mut self, frame: &CaptureFrame) {
-        let Self { decoder, tracker, log, all, records } = self;
-        decoder.feed(frame, |time, direction, wire| {
+        let Self { decoder, tracker, log, all, records, .. } = self;
+        decoder.feed(frame, |t, direction, wire| {
             if *all || tracker::tracked(wire) {
-                let mut record = json!({ "t": time, "type": "packet", "dir": direction.as_str() });
-                if let (Some(target), serde_json::Value::Object(fields)) = (record.as_object_mut(), log::message(wire)) {
-                    target.extend(fields);
-                }
-                log.write(record);
+                log.write(&Record::Packet {
+                    t,
+                    dir: direction.as_str().into(),
+                    kind: params::kind(wire).into(),
+                    code: params::code(wire),
+                    result: wire.return_code.map(i64::from),
+                    params: params::params(wire),
+                });
             }
-            tracker.observe(time, direction, wire, records);
+            tracker.observe(t, direction, wire, records);
             for record in records.drain(..) {
-                log.write(record);
+                log.write(&record);
             }
         });
+    }
+
+    fn close(self) -> ExitCode {
+        match self.log.finish() {
+            Ok(()) => {
+                println!("written to {}", self.path.display());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("cannot finish {}: {error}", self.path.display());
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn print_notes(&mut self, time: i64) {
@@ -143,7 +131,7 @@ impl Session {
             c.messages,
             c.encrypted,
             self.tracker.hits,
-            self.log.lines
+            self.log.records
         );
         let mut rows: Vec<_> = self.tracker.totals.iter().filter(|(_, t)| t.damage + t.healing > 0.0).collect();
         rows.sort_by(|a, b| (b.1.damage + b.1.healing).total_cmp(&(a.1.damage + a.1.healing)));
@@ -186,14 +174,15 @@ fn main() -> ExitCode {
     };
 
     let started = now_us();
-    let log = match Log::create(&options.out, &format!("combatlog-{}.jsonl", stamp(started))) {
+    let path = options.out.join(format!("combatlog-{}.{EXTENSION}", stamp(started)));
+    let log = match std::fs::create_dir_all(&options.out).and_then(|()| Writer::create(&path)) {
         Ok(log) => log,
         Err(error) => {
-            eprintln!("cannot create the log in {}: {error}", options.out.display());
+            eprintln!("cannot create {}: {error}", path.display());
             return ExitCode::FAILURE;
         }
     };
-    let mut session = Session { decoder: Decoder::new(), tracker: Tracker::default(), log, all: options.all, records: Vec::new() };
+    let mut session = Session { decoder: Decoder::new(), tracker: Tracker::default(), log, path, all: options.all, records: Vec::new() };
 
     if let Some(path) = &options.pcap {
         let mut file = match PcapFile::open(path) {
@@ -203,7 +192,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        session.log.write(json!({ "t": started, "type": "session", "version": env!("CARGO_PKG_VERSION"), "source": path.display().to_string() }));
+        session.log.write(&Record::Session { t: started, version: env!("CARGO_PKG_VERSION").into(), source: path.display().to_string() });
         let mut frame = CaptureFrame::default();
         let mut last = started;
         loop {
@@ -221,9 +210,7 @@ fn main() -> ExitCode {
             }
         }
         session.summary(last);
-        session.log.flush();
-        println!("written to {}", session.log.path().display());
-        return ExitCode::SUCCESS;
+        return session.close();
     }
 
     #[cfg(windows)]
@@ -250,9 +237,9 @@ fn main() -> ExitCode {
     let flag = stop.clone();
     let _ = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst));
 
-    session.log.write(json!({ "t": started, "type": "session", "version": env!("CARGO_PKG_VERSION"), "device": device }));
+    session.log.write(&Record::Session { t: started, version: env!("CARGO_PKG_VERSION").into(), source: device.clone() });
     println!("combatlog {} on {device}", env!("CARGO_PKG_VERSION"));
-    println!("writing {}", session.log.path().display());
+    println!("writing {}", session.path.display());
     println!("Ctrl+C to stop\n");
 
     let mut frame = CaptureFrame::default();
@@ -285,21 +272,7 @@ fn main() -> ExitCode {
             reported = Instant::now();
         }
     }
-    session.log.write(json!({ "t": now_us(), "type": "end" }));
+    session.log.write(&Record::End { t: now_us() });
     session.summary(now_us());
-    session.log.flush();
-    println!("written to {}", session.log.path().display());
-    ExitCode::SUCCESS
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stamps_are_utc() {
-        assert_eq!(stamp(0), "19700101-000000");
-        assert_eq!(stamp(1_796_300_000_000_000), "20261203-121320");
-        assert_eq!(clock(1_796_300_000_000_000), "12:13:20");
-    }
+    session.close()
 }

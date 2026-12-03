@@ -32,14 +32,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir dist
-          cp target/${{ matrix.target }}/release/combatlog README.md dist/
+          cp target/${{ matrix.target }}/release/combatlog target/${{ matrix.target }}/release/combatread README.md dist/
           tar -czf ${{ matrix.asset }} -C dist .
       - name: package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/combatlog.exe, README.md dist/
+          Copy-Item target/${{ matrix.target }}/release/combatlog.exe, target/${{ matrix.target }}/release/combatread.exe, README.md dist/
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
         with:

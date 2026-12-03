@@ -1,44 +1,5 @@
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
-
 use meter_core::capture::protocol18::{Value as Wire, WireMessage};
 use serde_json::{Map, Value, json};
-
-pub struct Log {
-    path: PathBuf,
-    out: BufWriter<File>,
-    pub lines: u64,
-}
-
-impl Log {
-    pub fn create(dir: &Path, name: &str) -> io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(name);
-        let out = BufWriter::with_capacity(1 << 16, File::create(&path)?);
-        Ok(Self { path, out, lines: 0 })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn write(&mut self, record: Value) {
-        if serde_json::to_writer(&mut self.out, &record).is_ok() && self.out.write_all(b"\n").is_ok() {
-            self.lines += 1;
-        }
-    }
-
-    pub fn flush(&mut self) {
-        let _ = self.out.flush();
-    }
-}
-
-impl Drop for Log {
-    fn drop(&mut self) {
-        self.flush();
-    }
-}
 
 pub fn kind(wire: &WireMessage) -> &'static str {
     match wire.kind {
@@ -53,12 +14,16 @@ pub fn code(wire: &WireMessage) -> Option<i64> {
     wire.integer(if wire.kind == 4 { 252 } else { 253 })
 }
 
-pub fn message(wire: &WireMessage) -> Value {
+pub fn params(wire: &WireMessage) -> Value {
     let mut params = Map::new();
     for (key, value) in wire.parameters.iter() {
         params.insert(key.to_string(), value_json(value));
     }
-    let mut out = json!({ "kind": kind(wire), "code": code(wire), "params": params });
+    Value::Object(params)
+}
+
+pub fn message(wire: &WireMessage) -> Value {
+    let mut out = json!({ "kind": kind(wire), "code": code(wire), "params": params(wire) });
     if let Some(result) = wire.return_code {
         out["result"] = json!(result);
     }
