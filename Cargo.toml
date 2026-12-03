@@ -1,0 +1,19 @@
+[package]
+name = "combatlog"
+version = "0.1.0"
+edition = "2024"
+description = "Records Albion Online combat and party traffic to JSON Lines for analysis"
+publish = false
+
+[dependencies]
+meter-capture = { git = "https://github.com/AlbionLab/AlbionMeter", rev = "a0a82064725c4310c62ca702367e29fdf9db2ac9", default-features = false }
+meter-core = { git = "https://github.com/AlbionLab/AlbionMeter", rev = "a0a82064725c4310c62ca702367e29fdf9db2ac9" }
+bumpalo = "3.20"
+ctrlc = "3.4"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
