@@ -101,6 +101,7 @@ impl Session {
                 log.write(&record);
             }
         });
+        log.flush();
     }
 
     fn close(self) -> ExitCode {
@@ -243,7 +244,6 @@ fn main() -> ExitCode {
     println!("Ctrl+C to stop\n");
 
     let mut frame = CaptureFrame::default();
-    let mut flushed = Instant::now();
     let mut reported = Instant::now();
     let mut seen = 0;
     while !stop.load(Ordering::SeqCst) {
@@ -260,10 +260,6 @@ fn main() -> ExitCode {
             }
         }
         session.print_notes(now_us());
-        if flushed.elapsed() >= Duration::from_secs(1) {
-            session.log.flush();
-            flushed = Instant::now();
-        }
         if !options.quiet && reported.elapsed() >= Duration::from_secs(10) {
             if session.tracker.hits != seen {
                 seen = session.tracker.hits;

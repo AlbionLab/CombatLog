@@ -116,23 +116,28 @@ impl Record {
 pub struct Writer {
     out: zstd::Encoder<'static, BufWriter<File>>,
     pub records: u64,
+    pending: bool,
 }
 
 impl Writer {
     pub fn create(path: &Path) -> io::Result<Self> {
         let file = BufWriter::with_capacity(1 << 16, File::create(path)?);
-        Ok(Self { out: zstd::Encoder::new(file, 3)?, records: 0 })
+        Ok(Self { out: zstd::Encoder::new(file, 3)?, records: 0, pending: false })
     }
 
     pub fn write(&mut self, record: &Record) {
         if rmp_serde::encode::write_named(&mut self.out, record).is_ok() {
             self.records += 1;
+            self.pending = true;
         }
     }
 
-    /// Ends the current zstd block, so everything written so far can be read even if the program dies.
+    /// Ends the current zstd block and hands it to the OS, so everything written so far survives a crash. The
+    /// compression window carries over, so frequent flushes cost little size.
     pub fn flush(&mut self) {
-        let _ = self.out.flush();
+        if std::mem::take(&mut self.pending) {
+            let _ = self.out.flush();
+        }
     }
 
     pub fn finish(self) -> io::Result<()> {
@@ -190,6 +195,21 @@ mod tests {
         writer.finish().unwrap();
         let read: Vec<Record> = Reader::open(&path).unwrap().collect();
         assert_eq!(read, vec![hit, packet]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn records_can_be_read_while_the_file_is_still_open() {
+        let dir = std::env::temp_dir().join(format!("combatlog-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.msgpack.zst");
+        let mut writer = Writer::create(&path).unwrap();
+        for t in 0..3 {
+            writer.write(&Record::End { t });
+            writer.flush();
+            assert_eq!(Reader::open(&path).unwrap().count(), t as usize + 1);
+        }
+        drop(writer);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
